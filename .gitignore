@@ -1,3 +1,3 @@
-/build*/
-/out/
+/build/
 __pycache__/
+/.xmake/
