@@ -4,7 +4,8 @@
 #include <bcrypt.h>
 #include <objbase.h>
 
-#include "shvi/plugin.h"
+#include "shvi/trainer.h"
+#include "shvi/overlay.h"
 
 #include <algorithm>
 #include <array>
@@ -290,6 +291,7 @@ struct Plugin {
     bool started = false;
     bool update_failed = false;
     shvi_coordinates_hud_fn hud = nullptr;
+    shvi_plugin_render_overlay_fn overlay = nullptr;
 };
 
 void stop_plugin(Plugin& plugin) noexcept
@@ -319,6 +321,9 @@ struct Session {
     OpenTarget target;
     std::vector<Plugin> plugins;
     std::optional<uint64_t> last_update;
+    HMODULE overlay_owner = nullptr;
+    uint64_t source_revision = 0;
+    uint64_t overlay_revision = 0;
 };
 
 void stop_session(Session& session) noexcept
@@ -351,7 +356,7 @@ void close_active_session() noexcept
 }
 
 int32_t start_plugin(Session& session, const fs::path& plugin_file, const shvi_plugin_start_info& info,
-    shvi_coordinates_hud_fn sink)
+    shvi_coordinates_hud_fn sink, shvi_trainer_command_fn trainer)
 {
     Plugin pending;
     std::unique_ptr<Plugin, PluginCleanup> cleanup(&pending);
@@ -377,15 +382,28 @@ int32_t start_plugin(Session& session, const fs::path& plugin_file, const shvi_p
     }
 
     callback_status = -1;
-    const auto entry = sink ? GetProcAddress(pending.module, "shvi_plugin_start_with_coordinates_hud") : nullptr;
-    if (entry && !belongs_to_plugin(pending.module, reinterpret_cast<LPCWSTR>(entry))) {
+    const auto trainer_entry = trainer ? GetProcAddress(pending.module, "shvi_plugin_start_with_trainer") : nullptr;
+    const auto hud_entry = sink && !trainer_entry
+        ? GetProcAddress(pending.module, "shvi_plugin_start_with_coordinates_hud") : nullptr;
+    const auto optional_entry = trainer_entry ? trainer_entry : hud_entry;
+    if (optional_entry && !belongs_to_plugin(pending.module, reinterpret_cast<LPCWSTR>(optional_entry))) {
         return SHVI_OPEN_PLUGIN_ABI_MISMATCH;
     }
-    pending.hud = entry ? sink : nullptr;
+    if (const auto overlay = GetProcAddress(pending.module, "shvi_plugin_render_overlay")) {
+        if (!belongs_to_plugin(pending.module, reinterpret_cast<LPCWSTR>(overlay))) {
+            return SHVI_OPEN_PLUGIN_ABI_MISMATCH;
+        }
+        pending.overlay = reinterpret_cast<shvi_plugin_render_overlay_fn>(overlay);
+    }
+    pending.hud = hud_entry ? sink : nullptr;
     const auto start = [&] {
-        callback_status = entry
-            ? reinterpret_cast<shvi_plugin_start_hud_fn>(entry)(&info, &pending.context, sink)
-            : pending.api.start(&info, &pending.context);
+        if (trainer_entry) {
+            callback_status = reinterpret_cast<shvi_plugin_start_trainer_fn>(trainer_entry)(&info, &pending.context, trainer);
+        } else if (hud_entry) {
+            callback_status = reinterpret_cast<shvi_plugin_start_hud_fn>(hud_entry)(&info, &pending.context, sink);
+        } else {
+            callback_status = pending.api.start(&info, &pending.context);
+        }
     };
     if (!call_plugin(start) || callback_status != 0) {
         return SHVI_OPEN_PLUGIN_START_FAILED;
@@ -398,7 +416,7 @@ int32_t start_plugin(Session& session, const fs::path& plugin_file, const shvi_p
 
 int32_t open_session(OpenTarget target, const wchar_t* game_exe, const wchar_t* plugins_path,
     const wchar_t* log_dir, shvi_coordinates_hud_fn sink, shvi_plugin_report_fn report,
-    DWORD& directory_error)
+    shvi_trainer_command_fn trainer, DWORD& directory_error)
 {
     const auto game_path = fs::absolute(fs::path(game_exe));
     auto plugin_location = fs::path(plugins_path);
@@ -456,7 +474,7 @@ int32_t open_session(OpenTarget target, const wchar_t* game_exe, const wchar_t* 
     const shvi_plugin_start_info info{
         sizeof(info), SHVI_PLUGIN_ABI_VERSION, session_id->c_str(), build->second.c_str(), logs.c_str()};
     for (const auto& candidate : candidates) {
-        const int32_t status = start_plugin(pending, candidate.file, info, sink);
+        const int32_t status = start_plugin(pending, candidate.file, info, sink, trainer);
         if (status != SHVI_OPEN_OK && target == OpenTarget::single_plugin) {
             return status;
         }
@@ -471,7 +489,7 @@ int32_t open_session(OpenTarget target, const wchar_t* game_exe, const wchar_t* 
 
 int32_t open_runtime(OpenTarget target, uint32_t abi, const wchar_t* game_exe, const wchar_t* plugins_path,
     const wchar_t* log_dir, shvi_coordinates_hud_fn sink, shvi_plugin_report_fn report,
-    DWORD& directory_error) noexcept
+    shvi_trainer_command_fn trainer, DWORD& directory_error) noexcept
 {
     if (abi != SHVI_ABI_VERSION) {
         return SHVI_OPEN_ABI_MISMATCH;
@@ -486,7 +504,7 @@ int32_t open_runtime(OpenTarget target, uint32_t abi, const wchar_t* game_exe, c
     try {
         const std::lock_guard<std::mutex> lock(session_lock);
         return active ? SHVI_OPEN_BUSY : open_session(target, game_exe, plugins_path, log_dir,
-            sink, report, directory_error);
+            sink, report, trainer, directory_error);
     } catch (...) {
         return SHVI_OPEN_INTERNAL_ERROR;
     }
@@ -505,16 +523,23 @@ int32_t SHVI_CALL shvi_open_with_coordinates_hud(uint32_t abi, const wchar_t* ga
 {
     DWORD directory_error = ERROR_SUCCESS;
     return open_runtime(OpenTarget::single_plugin, abi, game_exe, plugin_path, log_dir,
-        sink, nullptr, directory_error);
+        sink, nullptr, nullptr, directory_error);
 }
 
 int32_t SHVI_CALL shvi_open_directory(uint32_t abi, const wchar_t* game_exe,
     const wchar_t* plugins_dir, const wchar_t* log_dir, shvi_coordinates_hud_fn sink,
     shvi_plugin_report_fn report) noexcept
 {
+    return shvi_open_directory_with_trainer(abi, game_exe, plugins_dir, log_dir, sink, report, nullptr);
+}
+
+int32_t SHVI_CALL shvi_open_directory_with_trainer(uint32_t abi, const wchar_t* game_exe,
+    const wchar_t* plugins_dir, const wchar_t* log_dir, shvi_coordinates_hud_fn sink,
+    shvi_plugin_report_fn report, shvi_trainer_command_fn trainer) noexcept
+{
     DWORD directory_error = ERROR_SUCCESS;
     const int32_t status = open_runtime(OpenTarget::plugin_directory, abi, game_exe, plugins_dir, log_dir,
-        sink, report, directory_error);
+        sink, report, trainer, directory_error);
     if (status == SHVI_OPEN_PLUGIN_DIRECTORY_ERROR) {
         SetLastError(directory_error);
     }
@@ -552,6 +577,59 @@ void SHVI_CALL shvi_update(uint64_t update_seq, int32_t state, int32_t ped, floa
             }
             plugin.update_failed = true;
         }
+    } catch (...) {
+    }
+}
+
+namespace {
+struct OverlayDelivery {
+    uint32_t width, height;
+    shvi_overlay_sink_fn sink;
+    void* user;
+    Session& session;
+    HMODULE owner = nullptr;
+    bool delivered = false;
+};
+
+void SHVI_CALL deliver_overlay(void* opaque, const shvi_overlay_image* image)
+{
+    auto& frame = *static_cast<OverlayDelivery*>(opaque);
+    if (frame.delivered || !image || !image->rgba || !image->width || !image->height ||
+        image->width > frame.width || image->x > frame.width - image->width ||
+        image->height > frame.height || image->y > frame.height - image->height ||
+        image->stride < uint64_t(image->width) * 4) {
+        return;
+    }
+    auto& session = frame.session;
+    if (session.overlay_owner != frame.owner || session.source_revision != image->revision) {
+        session.overlay_owner = frame.owner;
+        session.source_revision = image->revision;
+        ++session.overlay_revision;
+    }
+    shvi_overlay_image outgoing = *image;
+    outgoing.revision = session.overlay_revision;
+    frame.delivered = true;
+    frame.sink(frame.user, &outgoing);
+}
+} // namespace
+
+void SHVI_CALL shvi_render_overlay(uint32_t width, uint32_t height, shvi_overlay_sink_fn sink, void* user) noexcept
+{
+    if (inside_runtime || !sink || !width || !height) return;
+    const RuntimeCall call;
+    try {
+        const std::lock_guard<std::mutex> lock(session_lock);
+        if (!active) return;
+        OverlayDelivery frame{width, height, sink, user, *active};
+        for (auto& plugin : active->plugins) {
+            if (!plugin.overlay || plugin.update_failed) continue;
+            frame.owner = plugin.module;
+            if (!call_plugin(plugin.overlay, plugin.context, width, height, deliver_overlay, &frame)) {
+                plugin.overlay = nullptr;
+            }
+            if (frame.delivered) return;
+        }
+        active->overlay_owner = nullptr;
     } catch (...) {
     }
 }

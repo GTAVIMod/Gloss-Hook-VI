@@ -1,0 +1,598 @@
+From 80a596894db16244b880b6b59c73e4b26b9d0614 Mon Sep 17 00:00:00 2001
+From: Gloss-Hook-VI <shvi@localhost>
+Date: Fri, 4 Dec 2026 19:12:02 +0800
+Subject: [PATCH] Leila: present the GlossTrainer ImGui overlay
+
+Resolve the optional Gloss-Hook-VI overlay export. Cache the image in the swap chain format and track upload slots with the present submission fence. Let F5 leave the Leila menu when the overlay channel is available.
+---
+ crates/victory-core/src/gloss_hook_vi.rs | 150 ++++++++++++++++++++++-
+ crates/victory-gpu/src/host.rs           |  10 ++
+ crates/victory-gpu/src/host/font.rs      |  51 ++++++++
+ crates/victory-gpu/src/host/leila.rs     |  53 +++-----
+ crates/victory-gpu/src/host/panel.rs     | 106 +++++++++++++++-
+ 5 files changed, 328 insertions(+), 42 deletions(-)
+
+diff --git a/crates/victory-core/src/gloss_hook_vi.rs b/crates/victory-core/src/gloss_hook_vi.rs
+index fa4a90b5..ce618e9c 100644
+--- a/crates/victory-core/src/gloss_hook_vi.rs
++++ b/crates/victory-core/src/gloss_hook_vi.rs
+@@ -1,8 +1,10 @@
+ //! Optional, host-owned Gloss-Hook-VI plugin session in the process running the title.
+-use std::ffi::{CStr, OsStr};
++use std::ffi::{CStr, OsStr, c_void};
++use std::mem::MaybeUninit;
+ use std::os::windows::ffi::OsStrExt;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, LazyLock, Mutex, RwLock, TryLockError};
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::time::{Duration, Instant};
+ 
+ use anyhow::{Context, Result, ensure};
+@@ -32,9 +34,99 @@ type OpenDirectoryWithTrainer = unsafe extern "C" fn(
+ ) -> i32;
+ type Update = unsafe extern "C" fn(u64, i32, i32, f32, f32, f32);
+ type Close = unsafe extern "C" fn();
++type RenderOverlay = unsafe extern "C" fn(u32, u32, OverlaySink, *mut c_void);
++type OverlaySink = unsafe extern "C" fn(*mut c_void, *const RawOverlayImage);
+ const ABI: u32 = 1;
+ const UNAVAILABLE: i32 = 2;
+ 
++// Matches shvi_overlay_image in sdk/shvi/overlay.h.
++#[repr(C)]
++struct RawOverlayImage {
++    x: u32,
++    y: u32,
++    width: u32,
++    height: u32,
++    stride: u32,
++    revision: u64,
++    rgba: *const u8,
++}
++
++#[cfg(target_pointer_width = "64")]
++const _: () = {
++    assert!(std::mem::size_of::<RawOverlayImage>() == 40);
++    assert!(std::mem::offset_of!(RawOverlayImage, stride) == 16);
++    assert!(std::mem::offset_of!(RawOverlayImage, revision) == 24);
++    assert!(std::mem::offset_of!(RawOverlayImage, rgba) == 32);
++};
++
++/// An opaque RGBA8 image borrowed for one synchronous overlay callback.
++pub struct OverlayImage<'a> {
++    pub at: (u32, u32),
++    pub session: u64,
++    pub revision: u64,
++    size: (u32, u32),
++    stride: usize,
++    rgba: &'a [MaybeUninit<u8>],
++}
++
++impl OverlayImage<'_> {
++    pub fn size(&self) -> (u32, u32) {
++        self.size
++    }
++
++    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
++        let row_bytes = self.size.0 as usize * 4;
++        self.rgba.chunks(self.stride).map(move |row| {
++            // SAFETY: each RGBA8 row initializes its pixels. Padding may be uninitialized.
++            unsafe { std::slice::from_raw_parts(row.as_ptr().cast(), row_bytes) }
++        })
++    }
++}
++
++struct OverlayRequest<F> {
++    session: u64,
++    viewport: (u32, u32),
++    sink: Option<F>,
++}
++
++unsafe extern "C" fn receive_overlay<F>(user: *mut c_void, image: *const RawOverlayImage)
++where
++    F: FnOnce(OverlayImage<'_>),
++{
++    // SAFETY: the runtime calls synchronously with our request and lends the image through the sink.
++    let request = unsafe { &mut *user.cast::<OverlayRequest<F>>() };
++    let Some(image) = (unsafe { image.as_ref() }) else { return };
++    let (view_width, view_height) = request.viewport;
++    let (width, height) = (image.width, image.height);
++    if image.rgba.is_null()
++        || width == 0
++        || height == 0
++        || image.x.checked_add(width).is_none_or(|right| right > view_width)
++        || image.y.checked_add(height).is_none_or(|bottom| bottom > view_height)
++    {
++        return;
++    }
++    let stride = image.stride as usize;
++    let Some(row_bytes) = (width as usize).checked_mul(4).filter(|&n| n <= stride) else { return };
++    let Some(bytes) = (height as usize - 1)
++        .checked_mul(stride)
++        .and_then(|n| n.checked_add(row_bytes))
++        .filter(|&n| n <= isize::MAX as usize)
++    else {
++        return;
++    };
++    let Some(sink) = request.sink.take() else { return };
++    sink(OverlayImage {
++        at: (image.x, image.y),
++        size: (width, height),
++        stride,
++        session: request.session,
++        revision: image.revision,
++        // SAFETY: the C ABI supplies readable rows for this callback. The last row needs no padding.
++        rgba: unsafe { std::slice::from_raw_parts(image.rgba.cast(), bytes) },
++    });
++}
++
+ // Matches shvi_coordinates_hud_sample in sdk/shvi/runtime.h.
+ #[repr(C)]
+ struct HudSample {
+@@ -164,6 +256,8 @@ struct Session {
+     _module: Module,
+     close: Close,
+     update: Update,
++    render_overlay: Option<RenderOverlay>,
++    id: u64,
+     sequence: u64,
+     player: PlayerHandle,
+     position: Option<(Instant, i32, [f32; 3])>,
+@@ -296,10 +390,17 @@ pub fn start(
+         "{opened_with} returned {result} for {}",
+         dll.display()
+     );
++    // SAFETY: this optional export uses the C ABI in sdk/shvi/overlay.h.
++    let render_overlay = module
++        .optional_export(c"shvi_render_overlay")
++        .map(|entry| unsafe { std::mem::transmute::<_, RenderOverlay>(entry) });
++    static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
+     *slot = Some(Session {
+         _module: module,
+         close,
+         update,
++        render_overlay,
++        id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+         sequence: 0,
+         player: PlayerHandle::default(),
+         position: None,
+@@ -343,6 +444,24 @@ pub fn frame() {
+     unsafe { (session.update)(sequence, state, ped, xyz[0], xyz[1], xyz[2]) };
+ }
+ 
++/// Whether the active runtime exposes the overlay channel.
++pub fn overlay_available() -> bool {
++    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.render_overlay.is_some())
++}
++
++/// Call the optional overlay producer for this frame. The sink must not reenter the runtime.
++pub fn render_overlay<F>(viewport: (u32, u32), sink: F)
++where
++    F: FnOnce(OverlayImage<'_>),
++{
++    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(session) = active.as_ref() else { return };
++    let Some(render) = session.render_overlay else { return };
++    let mut request = OverlayRequest { session: session.id, viewport, sink: Some(sink) };
++    // SAFETY: the session keeps the runtime loaded and `request` lives through the synchronous call.
++    unsafe { render(viewport.0, viewport.1, receive_overlay::<F>, (&raw mut request).cast()) };
++}
++
+ pub fn stop() {
+     let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(session) = slot.take() {
+@@ -356,6 +475,35 @@ pub fn stop() {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn overlay_sink_checks_stride_and_delivers_only_one_borrowed_image() {
++        fn deliver<F: FnOnce(OverlayImage<'_>)>(request: &mut OverlayRequest<F>, image: &RawOverlayImage) {
++            // SAFETY: the test owns the request and both pixel rows through the call.
++            unsafe { receive_overlay::<F>((request as *mut OverlayRequest<F>).cast(), image) };
++        }
++        let pixels = [1, 2, 3, 255, 99, 4, 5, 6, 255];
++        let mut image = RawOverlayImage { x: 3, y: 5, width: 1, height: 2, stride: 3, revision: 23, rgba: pixels.as_ptr() };
++        let mut called = false;
++        let mut request = OverlayRequest {
++            session: 17,
++            viewport: (4, 7),
++            sink: Some(|image: OverlayImage<'_>| {
++                called = true;
++                assert_eq!(image.at, (3, 5));
++                assert_eq!(image.size(), (1, 2));
++                assert_eq!((image.session, image.revision), (17, 23));
++                assert_eq!(image.rows().collect::<Vec<_>>(), [&[1, 2, 3, 255][..], &[4, 5, 6, 255][..]]);
++            }),
++        };
++        deliver(&mut request, &image);
++        assert!(request.sink.is_some());
++        image.stride = 5;
++        deliver(&mut request, &image);
++        assert!(request.sink.is_none());
++        deliver(&mut request, &image);
++        assert!(called);
++    }
++
+     #[test]
+     fn player_handles_follow_full_identity_and_reset_after_loss() {
+         let mut player = PlayerHandle::default();
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 1820af0f..47ef427b 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10127,6 +10127,7 @@ struct Presenter {
+     /// What the card does for frame generation, for the first seconds.
+     notice: panel::Notice,
+     coordinates: panel::CoordinatesHud,
++    gloss_overlay: panel::GlossOverlay,
+     /// The F1 settings menu.
+     menu: menu::Menu,
+     /// Leila's mod menu (F4; `VICTORY_LEILA_MENU=1`).
+@@ -10974,6 +10975,11 @@ impl Host {
+             p.notice.draw(self, copy, &back, (width, height), format);
+             let coordinates_upload = p.coordinates.draw(self, copy, &back, (width, height), format);
+             p.menu.draw(self, copy, &back, (width, height), format);
++            let gloss_upload = if leila::Leila::open() {
++                None
++            } else {
++                p.gloss_overlay.draw(self, copy, &back, (width, height), format)
++            };
+             p.leila.draw(self, copy, &back, (width, height), format);
+             #[cfg(not(feature = "diagnostics"))]
+             let _ = frame;
+@@ -11025,6 +11031,9 @@ impl Host {
+             if let Some(upload) = coordinates_upload {
+                 p.coordinates.submitted(upload, flown);
+             }
++            if let Some(upload) = gloss_upload {
++                p.gloss_overlay.submitted(upload, flown);
++            }
+             #[cfg(feature = "diagnostics")]
+             if let Some((buffer, footprint)) = capture {
+                 crate::capture::save_read_back(frame, &buffer, &footprint);
+@@ -11154,6 +11163,7 @@ impl Host {
+                 panel: panel::Panel::new(),
+                 notice: panel::Notice::new(),
+                 coordinates: panel::CoordinatesHud::default(),
++                gloss_overlay: panel::GlossOverlay::default(),
+                 menu: menu::Menu::new(),
+                 leila: leila::Leila::new(),
+                 tearing,
+diff --git a/crates/victory-gpu/src/host/font.rs b/crates/victory-gpu/src/host/font.rs
+index 84dce4c5..54c00c8d 100644
+--- a/crates/victory-gpu/src/host/font.rs
++++ b/crates/victory-gpu/src/host/font.rs
+@@ -64,6 +64,38 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
+     }
+ }
+ 
++/// Write an opaque RGB pixel in a format accepted by [`colours`].
++pub(super) fn write_rgb(format: DXGI_FORMAT, [r, g, b]: [u8; 3], output: &mut [u8]) {
++    match format {
++        DXGI_FORMAT_R8G8B8A8_UNORM => output.copy_from_slice(&[r, g, b, 0xFF]),
++        DXGI_FORMAT_B8G8R8A8_UNORM => output.copy_from_slice(&[b, g, r, 0xFF]),
++        DXGI_FORMAT_R10G10B10A2_UNORM => {
++            let c = |v: u8| u32::from(v) * 1023 / 255;
++            output.copy_from_slice(&(c(r) | c(g) << 10 | c(b) << 20 | 3 << 30).to_le_bytes());
++        }
++        DXGI_FORMAT_R16G16B16A16_FLOAT => {
++            let h = |v: u8| half(f32::from(v) / 255.0);
++            for (channel, bytes) in [h(r), h(g), h(b), half(1.0)].into_iter().zip(output.chunks_exact_mut(2)) {
++                bytes.copy_from_slice(&channel.to_le_bytes());
++            }
++        }
++        _ => unreachable!("unsupported overlay format"),
++    }
++}
++
++/// A float in [0, 1] as a half.
++fn half(v: f32) -> u16 {
++    if v <= 0.0 {
++        return 0;
++    }
++    let bits = v.to_bits();
++    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
++    if exp <= 0 {
++        return 0;
++    }
++    ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
++}
++
+ /// The bytes of a black and a white pixel of a swap chain's format.
+ pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
+     Some(match format {
+@@ -77,3 +109,22 @@ pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
+         _ => return None,
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn overlay_pixels_match_swap_chain_format() {
++        let rgb = [255, 128, 0];
++        let mut pixel = [0; 8];
++        write_rgb(DXGI_FORMAT_R8G8B8A8_UNORM, rgb, &mut pixel[..4]);
++        assert_eq!(&pixel[..4], &[255, 128, 0, 255]);
++        write_rgb(DXGI_FORMAT_B8G8R8A8_UNORM, rgb, &mut pixel[..4]);
++        assert_eq!(&pixel[..4], &[0, 128, 255, 255]);
++        write_rgb(DXGI_FORMAT_R10G10B10A2_UNORM, rgb, &mut pixel[..4]);
++        assert_eq!(&pixel[..4], &(1023u32 | 513 << 10 | 3 << 30).to_le_bytes());
++        write_rgb(DXGI_FORMAT_R16G16B16A16_FLOAT, rgb, &mut pixel);
++        assert_eq!(pixel, [0, 0x3C, 4, 0x38, 0, 0, 0, 0x3C]);
++    }
++}
+diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
+index 1985ee69..255c0343 100644
+--- a/crates/victory-gpu/src/host/leila.rs
++++ b/crates/victory-gpu/src/host/leila.rs
+@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_F5, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+ 
++use super::font::{colours, write_rgb};
+ use super::{Host, HostList, transition};
+ 
+ /// What the menu asks the game to do.
+@@ -99,37 +100,6 @@ const DIM: [u8; 3] = [0x9C, 0x92, 0xAE];
+ const ON: [u8; 3] = [0x4E, 0xD8, 0x8C];
+ const OFF: [u8; 3] = [0x4A, 0x42, 0x58];
+ 
+-/// A colour as the swap chain's format holds it.
+-fn pixel(format: DXGI_FORMAT, rgb: [u8; 3]) -> Option<Vec<u8>> {
+-    let [r, g, b] = rgb;
+-    Some(match format {
+-        DXGI_FORMAT_R8G8B8A8_UNORM => vec![r, g, b, 0xFF],
+-        DXGI_FORMAT_B8G8R8A8_UNORM => vec![b, g, r, 0xFF],
+-        DXGI_FORMAT_R10G10B10A2_UNORM => {
+-            let c = |v: u8| u32::from(v) * 1023 / 255;
+-            (c(r) | c(g) << 10 | c(b) << 20 | 3 << 30).to_le_bytes().to_vec()
+-        }
+-        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+-            let h = |v: u8| half(f32::from(v) / 255.0);
+-            [h(r), h(g), h(b), half(1.0)].iter().flat_map(|v| v.to_le_bytes()).collect()
+-        }
+-        _ => return None,
+-    })
+-}
+-
+-/// A float in [0, 1] as a half.
+-fn half(v: f32) -> u16 {
+-    if v <= 0.0 {
+-        return 0;
+-    }
+-    let bits = v.to_bits();
+-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+-    if exp <= 0 {
+-        return 0;
+-    }
+-    ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+-}
+-
+ /// A switch the menu keeps.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum Flag {
+@@ -257,7 +227,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
+     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+     KEYS.get_or_init(|| {
+         let _ = std::thread::Builder::new().name("leila menu keys".into()).spawn(|| {
+-            const WATCHED: [u16; 7] = [VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK];
++            const WATCHED: [u16; 8] = [VK_F5, VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK];
+             let mut was = [false; WATCHED.len()];
+             loop {
+                 std::thread::sleep(Duration::from_millis(10));
+@@ -296,7 +266,7 @@ unsafe impl Send for Buffers {}
+ impl Buffers {
+     fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+         let (width, height) = size(scale);
+-        let pitch = (width * pixel(format, TEXT)?.len() as u32).next_multiple_of(256);
++        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
+         let bytes = u64::from(pitch) * u64::from(height);
+         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+@@ -500,7 +470,7 @@ impl Drop for Pen {
+ /// The box painted in the format's bytes, `pitch` bytes a row; `scale` in thousandths of 1080 lines.
+ fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<Vec<u8>> {
+     let (w, h) = size(scale);
+-    let bytes = pixel(format, TEXT)?.len();
++    let bytes = colours(format)?[0].len();
+     let k = scale as f32 / 1000.0;
+     let s = |v: u32| (v as f32 * k) as i32;
+     let mut c = Canvas { w, h, px: vec![rgb(BODY_LOW); (w * h) as usize] };
+@@ -588,7 +558,7 @@ fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<V
+         for x in 0..w {
+             let p = c.px[(y * w + x) as usize].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+             let at = y as usize * pitch + x as usize * bytes;
+-            out[at..at + bytes].copy_from_slice(&pixel(format, p)?);
++            write_rgb(format, p, &mut out[at..at + bytes]);
+         }
+     }
+     Some(out)
+@@ -636,7 +606,7 @@ impl Leila {
+         }
+     }
+ 
+-    fn open() -> bool {
++    pub(super) fn open() -> bool {
+         crate::LEILA_MENU_OPEN.load(Ordering::Relaxed)
+     }
+ 
+@@ -756,6 +726,12 @@ impl Leila {
+         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
+         for vk in pressed {
+             let open = Self::open();
++            if vk == VK_F5 {
++                if open && victory_core::gloss_hook_vi::overlay_available() {
++                    crate::LEILA_MENU_OPEN.store(false, Ordering::Relaxed);
++                }
++                continue;
++            }
+             if vk == VK_F4 {
+                 crate::LEILA_MENU_OPEN.store(!open, Ordering::Relaxed);
+                 continue;
+@@ -886,12 +862,11 @@ mod tests {
+         };
+         for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+             let (w, h) = size(1000);
+-            let bytes = pixel(format, TEXT).unwrap().len();
++            let bytes = colours(format).unwrap()[0].len();
+             let pitch = (w as usize * bytes).next_multiple_of(256);
+             let out = paint(&view, format, 1000, pitch).unwrap();
+             assert_eq!(out.len(), pitch * h as usize);
+         }
+-        assert_eq!(half(1.0), 0x3C00);
+     }
+     /// A preview of the menu as a picture (`cargo test -p victory-gpu leila_preview -- --ignored`), written
+     /// where `VICTORY_LEILA_PREVIEW` says, as a BMP.
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 26d605b1..87f2f256 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -14,12 +14,13 @@ use std::sync::{Arc, OnceLock};
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::{Duration, Instant};
+ 
++use victory_core::gloss_hook_vi::{self, OverlayImage};
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+ 
+-use super::font::{colours, glyph};
++use super::font::{colours, glyph, write_rgb};
+ use super::{Host, HostList, transition};
+ 
+ /// How often the numbers change.
+@@ -266,6 +267,27 @@ impl Buffers {
+         self.fresh = true;
+     }
+ 
++    fn write_rgba(&mut self, turn: usize, image: &OverlayImage<'_>, pitch: u32) {
++        let pitch = pitch as usize;
++        let width = image.size().0 as usize;
++        let pixel_bytes = colours(self.format).unwrap()[0].len();
++        let mut converted = (self.format != DXGI_FORMAT_R8G8B8A8_UNORM).then(|| vec![0; width * pixel_bytes]);
++        for (y, rgba) in image.rows().enumerate() {
++            let row = if let Some(target) = &mut converted {
++                for (rgba, pixel) in rgba.chunks_exact(4).zip(target.chunks_exact_mut(pixel_bytes)) {
++                    write_rgb(self.format, [rgba[0], rgba[1], rgba[2]], pixel);
++                }
++                target.as_slice()
++            } else {
++                rgba
++            };
++            // SAFETY: the mapped upload has room for these pitched rows and its last use has finished.
++            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), self.uploads[turn].1.add(y * pitch), row.len()) };
++        }
++        self.turn = turn;
++        self.fresh = true;
++    }
++
+     /// Records the copy of the box onto `back` (of `width` x `height`, in the
+     /// state to be copied into), its upper left corner at `at`.
+     fn copy(
+@@ -536,7 +558,7 @@ impl CoordinatesHud {
+         extent: (u32, u32),
+         format: DXGI_FORMAT,
+     ) -> Option<usize> {
+-        let text = victory_core::gloss_hook_vi::coordinates_hud()?;
++        let text = gloss_hook_vi::coordinates_hud()?;
+         let CoordinatesLayout { shape, scale, at, capacity } = coordinates_layout(extent, text.len())?;
+         let drawn = size(shape, scale);
+         let bytes = u64::from(row_pitch(drawn.0, format)?) * u64::from(drawn.1);
+@@ -579,6 +601,86 @@ impl CoordinatesHud {
+     }
+ }
+ 
++/// Per-presenter upload cache for the optional Gloss-Hook-VI image.
++#[derive(Default)]
++pub(super) struct GlossOverlay {
++    buffers: Option<Buffers>,
++    /// Runtime session, image revision and extent last uploaded.
++    painted: Option<(u64, u64, (u32, u32))>,
++    upload_until: [u64; UPLOADS],
++    retry_at: Option<Instant>,
++}
++
++impl GlossOverlay {
++    pub(super) fn draw(
++        &mut self,
++        host: &Host,
++        list: &HostList,
++        back: &ID3D12Resource,
++        extent: (u32, u32),
++        format: DXGI_FORMAT,
++    ) -> Option<usize> {
++        let mut upload = None;
++        gloss_hook_vi::render_overlay(extent, |image| {
++            upload = self.draw_image(host, list, back, extent, format, image);
++        });
++        upload
++    }
++
++    fn draw_image(
++        &mut self,
++        host: &Host,
++        list: &HostList,
++        back: &ID3D12Resource,
++        extent: (u32, u32),
++        format: DXGI_FORMAT,
++        image: OverlayImage<'_>,
++    ) -> Option<usize> {
++        let (width, height) = image.size();
++        if width.max(height) > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION {
++            return None;
++        }
++        let pitch = row_pitch(width, format)?;
++        let bytes = u64::from(pitch) * u64::from(height);
++        if self.buffers.as_ref().is_none_or(|b| b.format != format || b.bytes < bytes) {
++            let now = Instant::now();
++            if self.retry_at.is_some_and(|at| now < at) {
++                return None;
++            }
++            let Some(buffers) = Buffers::new(host, image.size(), format, 1) else {
++                self.retry_at = Some(now + EVERY);
++                return None;
++            };
++            self.buffers = Some(buffers);
++            self.painted = None;
++            self.upload_until = [0; UPLOADS];
++            self.retry_at = None;
++        }
++        let buffers = self.buffers.as_mut()?;
++        let key = (image.session, image.revision, image.size());
++        let written = if self.painted == Some(key) {
++            None
++        } else {
++            let (_, finished) = super::submissions();
++            let slot = self.upload_until.iter().position(|&last| last <= finished)?;
++            buffers.write_rgba(slot, &image, pitch);
++            self.painted = Some(key);
++            list.keep(&buffers.uploads[slot].0);
++            Some(slot)
++        };
++        // In-flight lists also own their buffers when the image or swap-chain format changes.
++        list.keep(&buffers.card);
++        #[cfg(feature = "diagnostics")]
++        let _ours = crate::replay::record::unrecorded();
++        buffers.copy(&list.list, back, image.at, extent, image.size());
++        written
++    }
++
++    pub(super) fn submitted(&mut self, upload: usize, submission: u64) {
++        self.upload_until[upload] = submission;
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-- 
+2.47.0.windows.2
+

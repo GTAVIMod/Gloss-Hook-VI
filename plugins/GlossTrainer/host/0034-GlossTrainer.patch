@@ -1,0 +1,217 @@
+From a077c0950f45244f98e57b085ef9e56f3449d860 Mon Sep 17 00:00:00 2001
+From: Gloss-Hook-VI <shvi@localhost>
+Date: Fri, 4 Dec 2026 08:38:22 +0800
+Subject: [PATCH] Leila: bridge GlossTrainer commands to the menu queue
+
+Pass the optional trainer callback through Gloss-Hook-VI when Leila actions are on. Route validated requests through the menu action dispatcher and retain the original open path for older runtimes.
+---
+ apps/victory/src/run.rs                    | 38 +++++++++--
+ crates/victory-core/src/gloss_hook_vi.rs  | 75 +++++++++++++++++-----
+ crates/victory-loader/src/leila_actions.rs | 10 +++
+ 3 files changed, 103 insertions(+), 20 deletions(-)
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index b24e9c1c..409ed2b4 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -428,7 +428,8 @@ pub fn run(
+         late.load(file, show).map_err(|e| format!("{e:#}"))
+     }));
+     // The hash is of the bytes actually selected by the title loader.
+-    let _script_session = match victory_core::gloss_hook_vi::start(exe, hash.as_str() == native_1440p::RETAIL_BUILD) {
++    let trainer = victory_loader::leila_actions::on().then_some(leila_trainer_command as victory_core::gloss_hook_vi::TrainerCommand);
++    let _script_session = match victory_core::gloss_hook_vi::start(exe, hash.as_str() == native_1440p::RETAIL_BUILD, trainer) {
+         Ok(session) => session,
+         Err(error) => {
+             eprintln!("Gloss-Hook-VI disabled for this run: {error:#}");
+@@ -827,9 +828,14 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
+ /// Leila's mod menu: what it asks, handed to the game's thread.
+ #[cfg(windows)]
+ fn leila_ask(ask: victory_hle::LeilaAsk) {
++    victory_loader::leila_actions::ask(leila_action(ask));
++}
++
++#[cfg(windows)]
++fn leila_action(ask: victory_hle::LeilaAsk) -> victory_loader::leila_actions::Action {
+     use victory_hle::LeilaAsk as A;
+-    use victory_loader::leila_actions::{Action, ask as queue};
+-    queue(match ask {
++    use victory_loader::leila_actions::Action;
++    match ask {
+         A::Heal => Action::Heal,
+         A::ClearWanted => Action::ClearWanted,
+         A::SetWanted(level) => Action::SetWanted(level),
+@@ -843,7 +849,31 @@ fn leila_ask(ask: victory_hle::LeilaAsk) {
+         A::SavePosition => Action::SavePosition,
+         A::TeleportSaved => Action::TeleportSaved,
+         A::TeleportForward(m) => Action::TeleportForward(m),
+-    });
++    }
++}
++
++/// Translate the Gloss-Hook-VI trainer ABI to the same requests the Leila menu uses.
++#[cfg(windows)]
++extern "C" fn leila_trainer_command(command: u32, value: i32) -> i32 {
++    use victory_hle::LeilaAsk as A;
++    // Command IDs match shvi_trainer_command in sdk/shvi/trainer.h.
++    let ask = match (command, value) {
++        (1, _) => A::Heal,
++        (2, _) => A::ClearWanted,
++        (3, 0..=5) => A::SetWanted(value),
++        (4, 0..=8) => A::Vehicle(value as u32),
++        (5, 0..=23) => A::SetTime(value, 0),
++        (6, 0..=8) => A::Weather(value as usize),
++        (7, _) => A::SavePosition,
++        (8, _) => A::TeleportSaved,
++        (9, 10 | 50) => A::TeleportForward(value),
++        (10, 0 | 1) => A::NeverWanted(value == 1),
++        (11, 0 | 1) => A::ClockPaused(value == 1),
++        (12, 0) => A::WeatherFree,
++        (12, 1) => A::WeatherFreeze,
++        _ => return -1,
++    };
++    if victory_loader::leila_actions::try_ask(leila_action(ask)) { 0 } else { -1 }
+ }
+ 
+ /// Leila's mod menu: what the game shows it, as last read on the game's thread.
+diff --git a/crates/victory-core/src/gloss_hook_vi.rs b/crates/victory-core/src/gloss_hook_vi.rs
+index e34c3a34..fa4a90b5 100644
+--- a/crates/victory-core/src/gloss_hook_vi.rs
++++ b/crates/victory-core/src/gloss_hook_vi.rs
+@@ -19,6 +19,17 @@ type OpenDirectory = unsafe extern "C" fn(
+     unsafe extern "C" fn(*const HudSample),
+     unsafe extern "C" fn(*const u16, i32),
+ ) -> i32;
++/// A Gloss-Hook-VI trainer request. Zero means the Leila action was queued.
++pub type TrainerCommand = extern "C" fn(u32, i32) -> i32;
++type OpenDirectoryWithTrainer = unsafe extern "C" fn(
++    u32,
++    *const u16,
++    *const u16,
++    *const u16,
++    unsafe extern "C" fn(*const HudSample),
++    unsafe extern "C" fn(*const u16, i32),
++    TrainerCommand,
++) -> i32;
+ type Update = unsafe extern "C" fn(u64, i32, i32, f32, f32, f32);
+ type Close = unsafe extern "C" fn();
+ const ABI: u32 = 1;
+@@ -139,9 +150,13 @@ impl Drop for Module {
+     }
+ }
+ impl Module {
+-    fn export(&self, name: &CStr) -> Result<unsafe extern "system" fn() -> isize> {
++    fn optional_export(&self, name: &CStr) -> Option<unsafe extern "system" fn() -> isize> {
+         // SAFETY: the library is alive and the export name is NUL-terminated.
+         unsafe { GetProcAddress(self.0, name.as_ptr().cast()) }
++    }
++
++    fn export(&self, name: &CStr) -> Result<unsafe extern "system" fn() -> isize> {
++        self.optional_export(name)
+             .with_context(|| format!("missing Gloss-Hook-VI export {name:?}"))
+     }
+ }
+@@ -191,7 +206,11 @@ fn wide(path: &OsStr) -> Result<Vec<u16>> {
+     Ok(text)
+ }
+ 
+-pub fn start(title: &Path, known_image: bool) -> Result<Option<SessionGuard>> {
++pub fn start(
++    title: &Path,
++    known_image: bool,
++    trainer: Option<TrainerCommand>,
++) -> Result<Option<SessionGuard>> {
+     let app = std::env::current_exe()?;
+     let dir = app
+         .parent()
+@@ -229,28 +248,52 @@ pub fn start(title: &Path, known_image: bool) -> Result<Option<SessionGuard>> {
+             .with_context(|| format!("loading {}", dll.display()));
+     }
+     let module = Module(handle);
+-    // SAFETY: these three exports belong to the installed runtime's C ABI (sdk/shvi/runtime.h).
+-    let (open, update, close): (OpenDirectory, Update, Close) = unsafe {
++    // SAFETY: these exports belong to the installed runtime's C ABI (sdk/shvi/runtime.h).
++    let (update, close) = unsafe {
+         (
+-            std::mem::transmute::<_, OpenDirectory>(module.export(c"shvi_open_directory")?),
+             std::mem::transmute::<_, Update>(module.export(c"shvi_update")?),
+             std::mem::transmute::<_, Close>(module.export(c"shvi_close")?),
+         )
+     };
+-    // SAFETY: all three wide strings are live throughout this synchronous call.
+-    let result = unsafe {
+-        open(
+-            ABI,
+-            title.as_ptr(),
+-            plugin_dir.as_ptr(),
+-            log_path.as_ptr(),
+-            receive_coordinates,
+-            report_plugin,
+-        )
++    let (result, opened_with) = if let Some((entry, trainer)) = module
++        .optional_export(c"shvi_open_directory_with_trainer")
++        .zip(trainer)
++    {
++        // SAFETY: the optional export uses the C ABI in sdk/shvi/trainer.h. The wide strings live
++        // through the call, and the callback functions live through close.
++        let open = unsafe { std::mem::transmute::<_, OpenDirectoryWithTrainer>(entry) };
++        let result = unsafe {
++            open(
++                ABI,
++                title.as_ptr(),
++                plugin_dir.as_ptr(),
++                log_path.as_ptr(),
++                receive_coordinates,
++                report_plugin,
++                trainer,
++            )
++        };
++        (result, "shvi_open_directory_with_trainer")
++    } else {
++        // SAFETY: the original export uses the C ABI in sdk/shvi/runtime.h and the same lifetimes.
++        let open = unsafe {
++            std::mem::transmute::<_, OpenDirectory>(module.export(c"shvi_open_directory")?)
++        };
++        let result = unsafe {
++            open(
++                ABI,
++                title.as_ptr(),
++                plugin_dir.as_ptr(),
++                log_path.as_ptr(),
++                receive_coordinates,
++                report_plugin,
++            )
++        };
++        (result, "shvi_open_directory")
+     };
+     ensure!(
+         result == 0,
+-        "shvi_open_directory returned {result} for {}",
++        "{opened_with} returned {result} for {}",
+         dll.display()
+     );
+     *slot = Some(Session {
+diff --git a/crates/victory-loader/src/leila_actions.rs b/crates/victory-loader/src/leila_actions.rs
+index 6dfb2e71..b91c32df 100644
+--- a/crates/victory-loader/src/leila_actions.rs
++++ b/crates/victory-loader/src/leila_actions.rs
+@@ -1018,6 +1018,16 @@ pub fn ask(action: Action) {
+     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(action);
+ }
+ 
++/// Queue a request only when the menu action dispatcher can accept it.
++pub fn try_ask(action: Action) -> bool {
++    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++    if !on() || BROKEN.load(std::sync::atomic::Ordering::Relaxed) || queue.try_reserve(1).is_err() {
++        return false;
++    }
++    queue.push_back(action);
++    true
++}
++
+ /// Whether the actions run in this process (the game's code was found and hooked).
+ pub fn on() -> bool {
+     GAME.get().is_some()
+-- 
+2.47.0.windows.2
+

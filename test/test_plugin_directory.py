@@ -1,7 +1,7 @@
 """Isolated black-box regression tests for shvi_open_directory.
 
 Run from the project root after building the x64 Release runtime:
-    py -3 qa/test_plugin_directory.py -v
+    py -3 test/test_plugin_directory.py -v
 
 The suite copies the runtime DLL and manifest into a temporary directory, adds
 only a synthetic executable fingerprint there, and never executes that file or
@@ -492,7 +492,7 @@ def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument(
         "--dll",
         type=Path,
-        default=PROJECT_ROOT / "build" / "release" / "runtime" / "ScriptHookVI.dll",
+        default=PROJECT_ROOT / "build" / "release" / "runtime" / "GlossHookVI.dll",
         help="x64 runtime DLL (default: %(default)s)",
     )
     options, unittest_args = parser.parse_known_args(argv)

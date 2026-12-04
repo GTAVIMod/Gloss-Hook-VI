@@ -1,8 +1,8 @@
 """Black-box Windows integration checks for the Coordinates runtime ABI.
 
 PowerShell examples from the project root using the xmake release artifacts:
-    py -3 qa/test_coordinates_integration.py -v
-    py -3 qa/test_coordinates_integration.py -v --game "E:/Games/GTA6/GTA6.Xbox.v1.0.2.1/game_scarlett_master.exe"
+    py -3 test/test_coordinates_integration.py -v
+    py -3 test/test_coordinates_integration.py -v --game "E:/Games/GTA6/GTA6.Xbox.v1.0.2.1/game_scarlett_master.exe"
 
 The optional game executable is only passed to shvi_open as an identity input;
 this test suite never starts it. All coordinate samples are synthetic ABI calls.
@@ -473,7 +473,7 @@ def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(description=__doc__)
     runtime_dir = PROJECT_ROOT / "build" / "release" / "runtime"
     parser.add_argument(
-        "--dll", type=Path, default=runtime_dir / "ScriptHookVI.dll",
+        "--dll", type=Path, default=runtime_dir / "GlossHookVI.dll",
         help="runtime DLL exporting shvi_open/update/close (default: %(default)s)",
     )
     parser.add_argument(
