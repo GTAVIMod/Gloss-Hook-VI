@@ -1,16 +1,17 @@
 diff --git a/crates/victory-core/src/script_hook_vi.rs b/crates/victory-core/src/script_hook_vi.rs
 --- a/crates/victory-core/src/script_hook_vi.rs
 +++ b/crates/victory-core/src/script_hook_vi.rs
-@@ -2,7 +2,7 @@
+@@ -2,7 +2,8 @@
  use std::ffi::{CStr, OsStr};
  use std::os::windows::ffi::OsStrExt;
  use std::path::{Path, PathBuf};
 -use std::sync::Mutex;
-+use std::sync::{Arc, Mutex, RwLock};
++use std::sync::{Arc, LazyLock, Mutex, RwLock, TryLockError};
++use std::time::{Duration, Instant};
  
  use anyhow::{Context, Result, ensure};
  use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-@@ -11,10 +11,66 @@
+@@ -11,10 +12,101 @@
  };
  
  type Open = unsafe extern "C" fn(u32, *const u16, *const u16, *const u16) -> i32;
@@ -59,25 +60,60 @@ diff --git a/crates/victory-core/src/script_hook_vi.rs b/crates/victory-core/src
 +    }
 +}
 +
-+static HUD_LINE: RwLock<Option<Arc<str>>> = RwLock::new(None);
++const MAX_COORDINATE_AGE: Duration = Duration::from_secs(2);
++static UNAVAILABLE_LINE: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("PLAYER XYZ UNAVAILABLE"));
 +
-+unsafe extern "C" fn receive_coordinates(sample: *const HudSample) {
-+    // SAFETY: the installed runtime provides a borrowed sample for this synchronous callback.
-+    let next = unsafe { sample.as_ref() }.map(HudSample::line);
-+    let mut latest = HUD_LINE.write().unwrap_or_else(|e| e.into_inner());
-+    if latest.as_deref() != next.as_deref() {
-+        *latest = next.map(Arc::from);
++struct HudLine {
++    text: Arc<str>,
++    valid_until: Option<Instant>,
++}
++
++impl HudLine {
++    fn at(&self, now: Instant) -> Arc<str> {
++        if self.valid_until.is_some_and(|until| now >= until) {
++            Arc::clone(&UNAVAILABLE_LINE)
++        } else {
++            Arc::clone(&self.text)
++        }
 +    }
 +}
 +
-+/// Reads only the latest immutable text. The renderer never enters the plugin.
++static HUD_LINE: RwLock<Option<HudLine>> = RwLock::new(None);
++
++unsafe extern "C" fn receive_coordinates(sample: *const HudSample) {
++    // SAFETY: a borrowed sample for this synchronous callback, or null on close.
++    let next = unsafe { sample.as_ref() }.map(|s| {
++        let valid_until = (s.state == 0).then(|| Instant::now() + MAX_COORDINATE_AGE);
++        (s.line(), valid_until)
++    });
++    let mut latest = HUD_LINE.write().unwrap_or_else(|e| e.into_inner());
++    if let Some((text, valid_until)) = next {
++        if let Some(existing) = latest.as_mut().filter(|line| *line.text == *text) {
++            existing.valid_until = valid_until;
++        } else {
++            *latest = Some(HudLine {
++                text: Arc::from(text),
++                valid_until,
++            });
++        }
++    } else {
++        *latest = None;
++    }
++}
++
++/// Skip one draw if a publication is in progress. The renderer never waits for the plugin.
 +pub fn coordinates_hud() -> Option<Arc<str>> {
-+    HUD_LINE.read().unwrap_or_else(|e| e.into_inner()).clone()
++    let line = match HUD_LINE.try_read() {
++        Ok(guard) => guard,
++        Err(TryLockError::Poisoned(error)) => error.into_inner(),
++        Err(TryLockError::WouldBlock) => return None,
++    };
++    line.as_ref().map(|line| line.at(Instant::now()))
 +}
  
  struct Module(HMODULE);
  // A Windows module reference is process-wide. Access to the session is serialized by ACTIVE.
-@@ -100,7 +156,20 @@
+@@ -100,7 +192,20 @@
          )
      };
      // SAFETY: all three wide strings are live throughout this synchronous call.
@@ -99,7 +135,7 @@ diff --git a/crates/victory-core/src/script_hook_vi.rs b/crates/victory-core/src
      ensure!(
          result == 0,
          "shvi_open returned {result} for {}",
-@@ -129,3 +198,28 @@
+@@ -129,3 +234,39 @@
          drop(session);
      }
  }
@@ -107,6 +143,17 @@ diff --git a/crates/victory-core/src/script_hook_vi.rs b/crates/victory-core/src
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn silence_expires_a_valid_reading() {
++        let until = Instant::now() + MAX_COORDINATE_AGE;
++        let line = HudLine {
++            text: Arc::from("PLAYER X 1.00  Y 2.00  Z 3.00"),
++            valid_until: Some(until),
++        };
++        assert_eq!(line.at(until - MAX_COORDINATE_AGE), line.text);
++        assert_eq!(line.at(until).as_ref(), "PLAYER XYZ UNAVAILABLE");
++    }
 +
 +    #[test]
 +    fn coordinates_line_handles_origin_motion_and_loss() {
@@ -295,7 +342,16 @@ diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/
          self.cost += began.elapsed();
      }
  }
-@@ -450,7 +464,7 @@
+@@ -408,6 +422,8 @@
+ const NOTICE_FOR: Duration = Duration::from_secs(30);
+ /// The longest notice line, in characters.
+ const NOTICE_COLUMNS: u32 = 52;
++/// Distance in dots from the top edge to the start notice.
++const NOTICE_TOP: u32 = 24;
+ 
+ /// What this card does for frame generation, said at the top of the picture
+ /// for the first [`NOTICE_FOR`] of a run (`crate::streamline::notice`); in
+@@ -450,7 +466,7 @@
          let scale = scale(height);
          if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
              std::mem::forget(self.buffers.take());
@@ -304,23 +360,24 @@ diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/
              self.written = false;
              if self.buffers.is_none() {
                  self.done = true;
-@@ -459,11 +473,107 @@
+@@ -459,11 +475,107 @@
          }
          let Some(buffers) = &mut self.buffers else { return };
          if !std::mem::replace(&mut self.written, true) {
 -            buffers.write(&self.lines);
 -        }
 -        let (w, _) = size(self.shape, scale);
+-        let at = (width.saturating_sub(w) / 2, 24 * scale);
+-        buffers.copy(&list.list, back, at, (width, height));
 +            buffers.write(&self.lines, self.shape);
 +        }
 +        let (w, h) = size(self.shape, scale);
-         let at = (width.saturating_sub(w) / 2, 24 * scale);
--        buffers.copy(&list.list, back, at, (width, height));
++        let at = (width.saturating_sub(w) / 2, NOTICE_TOP * scale);
 +        buffers.copy(&list.list, back, at, (width, height), (w, h));
 +    }
 +}
 +
-+/// The 446-pixel settings menu at its smallest tier leaves 17 pixels below it at 480p.
++/// The 446-pixel settings menu at its smallest tier leaves 17 pixels above it at 480p.
 +const COORDINATES_MIN_HEIGHT: u32 = 480;
 +
 +struct CoordinatesLayout {
@@ -336,19 +393,19 @@ diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/
 +    }
 +    let preferred = scale(height);
 +    let inset_x = 12 * preferred;
-+    let usable_width = width.checked_sub(2 * inset_x)?;
++    let panel_width = size(PANEL, preferred).0;
++    let usable_width = width.checked_sub(panel_width + 2 * inset_x)?;
 +    let columns = u32::try_from(columns).ok()?;
 +    if columns > usable_width.saturating_sub(2 * RIM) / CELL.0 {
 +        return None;
 +    }
 +    let shape = Shape { columns, lines: 1 };
 +    let scale = preferred.min(usable_width / size(shape, 1).0);
-+    let (w, h) = size(shape, scale);
-+    let inset_y = (2 + (height - COORDINATES_MIN_HEIGHT) / 2).min(inset_x);
++    let (w, _) = size(shape, scale);
 +    Some(CoordinatesLayout {
 +        shape,
 +        scale,
-+        at: (width - inset_x - w, height - inset_y - h),
++        at: (width - inset_x - w, 2 * preferred),
 +        capacity: (usable_width, size(shape, preferred).1),
 +    })
 +}
@@ -416,11 +473,11 @@ diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/
      }
  }
  
-@@ -516,6 +626,52 @@
+@@ -516,6 +628,57 @@
      }
  
      #[test]
-+    fn coordinates_fit_in_the_bottom_right() {
++    fn coordinates_fit_in_the_top_right_above_the_notice() {
 +        let text = "PLAYER X -1234.56  Y 0.00  Z 20.00";
 +        let cases = [
 +            ((640, 480), 1),
@@ -428,18 +485,23 @@ diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/
 +            ((1920, 1080), 2),
 +            ((2560, 1440), 2),
 +            ((3840, 2160), 4),
-+            ((300, 1080), 1),
++            ((800, 1080), 1),
++            ((480, 480), 1),
 +        ];
 +        for ((width, height), expected_scale) in cases {
 +            let layout = coordinates_layout((width, height), text.len()).unwrap();
 +            assert_eq!(layout.shape.columns as usize, text.len());
 +            assert_eq!(layout.scale, expected_scale);
 +            let (w, h) = size(layout.shape, layout.scale);
-+            assert!(layout.at.0 + w < width && layout.at.1 + h < height);
++            let preferred = scale(height);
++            assert_eq!(layout.at.0 + w, width - 12 * preferred);
++            assert!(layout.at.0 >= size(PANEL, preferred).0 + 12 * preferred);
++            assert_eq!(layout.at.1, 2 * preferred);
++            assert!(layout.at.1 + h < NOTICE_TOP * preferred);
 +            assert!(w <= layout.capacity.0 && h <= layout.capacity.1);
-+            assert!(layout.at.1 >= 463);
 +        }
-+        assert!(coordinates_layout((200, 720), text.len()).is_none());
++        assert!(coordinates_layout((479, 480), text.len()).is_none());
++        assert!(coordinates_layout((300, 1080), text.len()).is_none());
 +        assert!(coordinates_layout((640, 479), text.len()).is_none());
 +        assert!(coordinates_layout((640, 480), 0).is_none());
 +    }

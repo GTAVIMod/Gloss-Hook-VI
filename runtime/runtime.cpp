@@ -6,6 +6,7 @@
 
 #include "shvi/plugin.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -15,8 +16,11 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -212,27 +216,117 @@ bool call_plugin(Callback callback, Args... args) noexcept
     }
 }
 
-struct Session {
+struct PluginCandidate {
+    std::wstring name;
+    fs::path file;
+};
+
+struct DirectorySearch {
+    explicit DirectorySearch(HANDLE search_handle) : handle(search_handle) {}
+    ~DirectorySearch() { FindClose(handle); }
+
+    DirectorySearch(const DirectorySearch&) = delete;
+    DirectorySearch& operator=(const DirectorySearch&) = delete;
+
+    HANDLE handle;
+};
+
+bool is_asi_filename(std::wstring_view name) noexcept
+{
+    constexpr std::wstring_view suffix = L".asi";
+    if (name.size() < suffix.size()) {
+        return false;
+    }
+    name.remove_prefix(name.size() - suffix.size());
+    const int length = static_cast<int>(suffix.size());
+    return CompareStringOrdinal(name.data(), length, suffix.data(), length, TRUE) == CSTR_EQUAL;
+}
+
+DWORD collect_plugin_candidates(const fs::path& directory, std::vector<PluginCandidate>& candidates)
+{
+    WIN32_FIND_DATAW entry{};
+    const auto pattern = directory / L"*";
+    const auto handle = FindFirstFileW(pattern.c_str(), &entry);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            return error;
+        }
+        // Distinguish a missing or empty directory from an existing file.
+        const DWORD attributes = GetFileAttributesW(directory.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const DWORD attributes_error = GetLastError();
+            return attributes_error == ERROR_FILE_NOT_FOUND || attributes_error == ERROR_PATH_NOT_FOUND
+                ? ERROR_SUCCESS : attributes_error;
+        }
+        if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            return ERROR_DIRECTORY;
+        }
+        return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
+    }
+
+    const DirectorySearch search(handle);
+    do {
+        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && is_asi_filename(entry.cFileName)) {
+            candidates.push_back({entry.cFileName, directory / entry.cFileName});
+        }
+    } while (FindNextFileW(search.handle, &entry));
+    const DWORD error = GetLastError();
+    if (error != ERROR_NO_MORE_FILES) {
+        return error;
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const PluginCandidate& left, const PluginCandidate& right) {
+        const int order = CompareStringOrdinal(left.name.c_str(), -1, right.name.c_str(), -1, TRUE);
+        return order == CSTR_EQUAL ? left.name < right.name : order == CSTR_LESS_THAN;
+    });
+    return ERROR_SUCCESS;
+}
+
+struct Plugin {
     HMODULE module = nullptr;
     shvi_plugin_api api{};
     void* context = nullptr;
     bool started = false;
+    bool update_failed = false;
     shvi_coordinates_hud_fn hud = nullptr;
+};
+
+void stop_plugin(Plugin& plugin) noexcept
+{
+    if (plugin.started || plugin.context) {
+        call_plugin(plugin.api.stop, plugin.context);
+    }
+    if (plugin.hud) {
+        call_plugin(plugin.hud, nullptr);
+    }
+    if (plugin.module) {
+        FreeLibrary(plugin.module);
+    }
+    plugin = {};
+}
+
+struct PluginCleanup {
+    void operator()(Plugin* plugin) const noexcept { stop_plugin(*plugin); }
+};
+
+enum class OpenTarget {
+    single_plugin,
+    plugin_directory,
+};
+
+struct Session {
+    OpenTarget target;
+    std::vector<Plugin> plugins;
     std::optional<uint64_t> last_update;
 };
 
 void stop_session(Session& session) noexcept
 {
-    if (session.started || session.context) {
-        call_plugin(session.api.stop, session.context);
+    for (auto plugin = session.plugins.rbegin(); plugin != session.plugins.rend(); ++plugin) {
+        stop_plugin(*plugin);
     }
-    if (session.hud) {
-        call_plugin(session.hud, nullptr);
-    }
-    if (session.module) {
-        FreeLibrary(session.module);
-    }
-    session = {};
+    session.plugins.clear();
 }
 
 struct SessionCleanup {
@@ -240,7 +334,7 @@ struct SessionCleanup {
 };
 
 std::mutex session_lock;
-Session active;
+std::optional<Session> active;
 thread_local bool inside_runtime = false;
 
 struct RuntimeCall {
@@ -248,38 +342,19 @@ struct RuntimeCall {
     ~RuntimeCall() { inside_runtime = false; }
 };
 
-int32_t open_session(const wchar_t* game_exe, const wchar_t* plugin_path, const wchar_t* log_dir,
+void close_active_session() noexcept
+{
+    if (active) {
+        stop_session(*active);
+        active.reset();
+    }
+}
+
+int32_t start_plugin(Session& session, const fs::path& plugin_file, const shvi_plugin_start_info& info,
     shvi_coordinates_hud_fn sink)
 {
-    const auto game_path = fs::absolute(fs::path(game_exe));
-    const auto plugin_file = fs::absolute(fs::path(plugin_path));
-    const auto logs = fs::absolute(fs::path(log_dir));
-
-    // Verify the selected executable's bytes and hold it against writes or
-    // replacement until plugin startup completes.
-    const auto builds = read_build_manifest();
-    if (!builds) {
-        return SHVI_OPEN_MANIFEST_ERROR;
-    }
-    const ExecutableFile executable(game_path.c_str());
-    if (executable.handle == INVALID_HANDLE_VALUE) {
-        return SHVI_OPEN_EXECUTABLE_IO_ERROR;
-    }
-    const auto digest = hash_executable(executable.handle);
-    if (!digest) {
-        return SHVI_OPEN_EXECUTABLE_IO_ERROR;
-    }
-    const auto build = builds->find(*digest);
-    if (build == builds->end()) {
-        return SHVI_OPEN_UNSUPPORTED_BUILD;
-    }
-    const auto session_id = make_session_id();
-    if (!session_id) {
-        return SHVI_OPEN_INTERNAL_ERROR;
-    }
-
-    Session pending;
-    const std::unique_ptr<Session, SessionCleanup> cleanup(&pending);
+    Plugin pending;
+    std::unique_ptr<Plugin, PluginCleanup> cleanup(&pending);
     pending.module = LoadLibraryExW(plugin_file.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!pending.module) {
@@ -301,8 +376,6 @@ int32_t open_session(const wchar_t* game_exe, const wchar_t* plugin_path, const 
         return SHVI_OPEN_PLUGIN_ABI_MISMATCH;
     }
 
-    const shvi_plugin_start_info info{
-        sizeof(info), SHVI_PLUGIN_ABI_VERSION, session_id->c_str(), build->second.c_str(), logs.c_str()};
     callback_status = -1;
     const auto entry = sink ? GetProcAddress(pending.module, "shvi_plugin_start_with_coordinates_hud") : nullptr;
     if (entry && !belongs_to_plugin(pending.module, reinterpret_cast<LPCWSTR>(entry))) {
@@ -318,8 +391,105 @@ int32_t open_session(const wchar_t* game_exe, const wchar_t* plugin_path, const 
         return SHVI_OPEN_PLUGIN_START_FAILED;
     }
     pending.started = true;
-    active = std::exchange(pending, Session{});
+    session.plugins.push_back(pending);
+    cleanup.release();
     return SHVI_OPEN_OK;
+}
+
+int32_t open_session(OpenTarget target, const wchar_t* game_exe, const wchar_t* plugins_path,
+    const wchar_t* log_dir, shvi_coordinates_hud_fn sink, shvi_plugin_report_fn report,
+    DWORD& directory_error)
+{
+    const auto game_path = fs::absolute(fs::path(game_exe));
+    auto plugin_location = fs::path(plugins_path);
+    if (target == OpenTarget::plugin_directory) {
+        std::error_code path_error;
+        plugin_location = fs::absolute(plugin_location, path_error);
+        if (path_error) {
+            directory_error = static_cast<DWORD>(path_error.value());
+            return SHVI_OPEN_PLUGIN_DIRECTORY_ERROR;
+        }
+        if (!plugin_location.has_filename() && plugin_location.has_relative_path()) {
+            plugin_location = plugin_location.parent_path();
+        }
+    } else {
+        plugin_location = fs::absolute(plugin_location);
+    }
+    const auto logs = fs::absolute(fs::path(log_dir));
+
+    // Verify the selected executable's bytes and hold it against writes or
+    // replacement until all plugin startup callbacks complete.
+    const auto builds = read_build_manifest();
+    if (!builds) {
+        return SHVI_OPEN_MANIFEST_ERROR;
+    }
+    const ExecutableFile executable(game_path.c_str());
+    if (executable.handle == INVALID_HANDLE_VALUE) {
+        return SHVI_OPEN_EXECUTABLE_IO_ERROR;
+    }
+    const auto digest = hash_executable(executable.handle);
+    if (!digest) {
+        return SHVI_OPEN_EXECUTABLE_IO_ERROR;
+    }
+    const auto build = builds->find(*digest);
+    if (build == builds->end()) {
+        return SHVI_OPEN_UNSUPPORTED_BUILD;
+    }
+    const auto session_id = make_session_id();
+    if (!session_id) {
+        return SHVI_OPEN_INTERNAL_ERROR;
+    }
+
+    std::vector<PluginCandidate> candidates;
+    if (target == OpenTarget::plugin_directory) {
+        directory_error = collect_plugin_candidates(plugin_location, candidates);
+        if (directory_error != ERROR_SUCCESS) {
+            return SHVI_OPEN_PLUGIN_DIRECTORY_ERROR;
+        }
+    } else {
+        candidates.push_back({{}, std::move(plugin_location)});
+    }
+
+    Session pending{target, {}, {}};
+    std::unique_ptr<Session, SessionCleanup> cleanup(&pending);
+    pending.plugins.reserve(candidates.size());
+    const shvi_plugin_start_info info{
+        sizeof(info), SHVI_PLUGIN_ABI_VERSION, session_id->c_str(), build->second.c_str(), logs.c_str()};
+    for (const auto& candidate : candidates) {
+        const int32_t status = start_plugin(pending, candidate.file, info, sink);
+        if (status != SHVI_OPEN_OK && target == OpenTarget::single_plugin) {
+            return status;
+        }
+        if (report) {
+            call_plugin(report, candidate.name.c_str(), status);
+        }
+    }
+    active.emplace(std::move(pending));
+    cleanup.release();
+    return SHVI_OPEN_OK;
+}
+
+int32_t open_runtime(OpenTarget target, uint32_t abi, const wchar_t* game_exe, const wchar_t* plugins_path,
+    const wchar_t* log_dir, shvi_coordinates_hud_fn sink, shvi_plugin_report_fn report,
+    DWORD& directory_error) noexcept
+{
+    if (abi != SHVI_ABI_VERSION) {
+        return SHVI_OPEN_ABI_MISMATCH;
+    }
+    if (!game_exe || !*game_exe || !plugins_path || !*plugins_path || !log_dir || !*log_dir) {
+        return SHVI_OPEN_INVALID_ARGUMENT;
+    }
+    if (inside_runtime) {
+        return SHVI_OPEN_BUSY;
+    }
+    const RuntimeCall call;
+    try {
+        const std::lock_guard<std::mutex> lock(session_lock);
+        return active ? SHVI_OPEN_BUSY : open_session(target, game_exe, plugins_path, log_dir,
+            sink, report, directory_error);
+    } catch (...) {
+        return SHVI_OPEN_INTERNAL_ERROR;
+    }
 }
 
 } // namespace
@@ -333,22 +503,22 @@ int32_t SHVI_CALL shvi_open(uint32_t abi, const wchar_t* game_exe,
 int32_t SHVI_CALL shvi_open_with_coordinates_hud(uint32_t abi, const wchar_t* game_exe,
     const wchar_t* plugin_path, const wchar_t* log_dir, shvi_coordinates_hud_fn sink) noexcept
 {
-    if (abi != SHVI_ABI_VERSION) {
-        return SHVI_OPEN_ABI_MISMATCH;
+    DWORD directory_error = ERROR_SUCCESS;
+    return open_runtime(OpenTarget::single_plugin, abi, game_exe, plugin_path, log_dir,
+        sink, nullptr, directory_error);
+}
+
+int32_t SHVI_CALL shvi_open_directory(uint32_t abi, const wchar_t* game_exe,
+    const wchar_t* plugins_dir, const wchar_t* log_dir, shvi_coordinates_hud_fn sink,
+    shvi_plugin_report_fn report) noexcept
+{
+    DWORD directory_error = ERROR_SUCCESS;
+    const int32_t status = open_runtime(OpenTarget::plugin_directory, abi, game_exe, plugins_dir, log_dir,
+        sink, report, directory_error);
+    if (status == SHVI_OPEN_PLUGIN_DIRECTORY_ERROR) {
+        SetLastError(directory_error);
     }
-    if (!game_exe || !*game_exe || !plugin_path || !*plugin_path || !log_dir || !*log_dir) {
-        return SHVI_OPEN_INVALID_ARGUMENT;
-    }
-    if (inside_runtime) {
-        return SHVI_OPEN_BUSY;
-    }
-    const RuntimeCall call;
-    try {
-        const std::lock_guard<std::mutex> lock(session_lock);
-        return active.started ? SHVI_OPEN_BUSY : open_session(game_exe, plugin_path, log_dir, sink);
-    } catch (...) {
-        return SHVI_OPEN_INTERNAL_ERROR;
-    }
+    return status;
 }
 
 void SHVI_CALL shvi_update(uint64_t update_seq, int32_t state, int32_t ped, float x, float y, float z) noexcept
@@ -359,10 +529,10 @@ void SHVI_CALL shvi_update(uint64_t update_seq, int32_t state, int32_t ped, floa
     const RuntimeCall call;
     try {
         const std::lock_guard<std::mutex> lock(session_lock);
-        if (!active.started || (active.last_update && update_seq <= *active.last_update)) {
+        if (!active || (active->last_update && update_seq <= *active->last_update)) {
             return;
         }
-        active.last_update = update_seq;
+        active->last_update = update_seq;
         if (state == SHVI_SNAPSHOT_VALID && !(std::isfinite(x) && std::isfinite(y) && std::isfinite(z))) {
             state = SHVI_SNAPSHOT_UNAVAILABLE;
         }
@@ -372,8 +542,15 @@ void SHVI_CALL shvi_update(uint64_t update_seq, int32_t state, int32_t ped, floa
         const bool valid = state == SHVI_SNAPSHOT_VALID;
         const shvi_snapshot snapshot{update_seq, state, valid ? ped : 0,
             valid ? x : 0.0f, valid ? y : 0.0f, valid ? z : 0.0f, 0};
-        if (!call_plugin(active.api.update, active.context, &snapshot)) {
-            stop_session(active);
+        for (auto& plugin : active->plugins) {
+            if (plugin.update_failed || call_plugin(plugin.api.update, plugin.context, &snapshot)) {
+                continue;
+            }
+            if (active->target == OpenTarget::single_plugin) {
+                close_active_session();
+                return;
+            }
+            plugin.update_failed = true;
         }
     } catch (...) {
     }
@@ -387,7 +564,7 @@ void SHVI_CALL shvi_close(void) noexcept
     const RuntimeCall call;
     try {
         const std::lock_guard<std::mutex> lock(session_lock);
-        stop_session(active);
+        close_active_session();
     } catch (...) {
     }
 }
